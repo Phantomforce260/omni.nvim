@@ -1,20 +1,28 @@
 local M = {}
 
 local defaults = {
+
+    -- Supported file extensions (so far)
     extensions = {
         "mp3", "flac", "ogg", "m4a", "opus", "wav",
         "mp4", "webm", "mov", "avi", "m4v"
     },
+
+    -- Binary names
     python = "python3",
     ffmpeg = "ffmpeg",
     ffprobe = "ffprobe",
+
+    -- Prevent writes when read-only fields are changed (e.g. _source/_format/info).
+    -- Set to false to allow writing anyway.
+    guard = true,
 }
 
 M.options = vim.deepcopy(defaults)
 
 local group = vim.api.nvim_create_augroup("Omni", { clear = true })
 
--- Resolve plugin root from this file: .../lua/omni/init.lua -> plugin root
+-- Resolve plugin root from this file
 local _src = debug.getinfo(1, "S").source
 if _src:sub(1, 1) == "@" then
     _src = _src:sub(2)
@@ -31,14 +39,14 @@ local MUTAGEN_EXTS = {
     wav = true,
     aiff = true,
     mp4 = true,
-    m4v = true,
+    m4v = true
 }
 
 local FFMPEG_EXTS = {
     webm = true,
     avi = true,
     mov = true,
-    mkv = true,
+    mkv = true
 }
 
 local function extension_patterns(exts)
@@ -55,12 +63,103 @@ local function get_ext(path)
     return ext and ext:lower() or ""
 end
 
-local function notify_err(msg)
-    vim.notify("omni.nvim: " .. msg, vim.log.levels.ERROR)
+local function notify_err(msg) vim.notify("omni.nvim: " .. msg, vim.log.levels.ERROR) end
+
+local function notify_info(msg) vim.notify("omni.nvim: " .. msg, vim.log.levels.INFO) end
+
+local function deep_equal(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= type(b) or type(a) ~= "table" then
+        return false
+    end
+
+    -- Compare array/hash keys.
+    -- JSON objects/arrays decoded by vim.json.
+    local seen = {}
+    for k, v in pairs(a) do
+        seen[k] = true
+        if not deep_equal(v, b[k]) then
+            return false
+        end
+    end
+    for k, _ in pairs(b) do
+        if not seen[k] then
+            return false
+        end
+    end
+    return true
 end
 
-local function notify_info(msg)
-    vim.notify("omni.nvim: " .. msg, vim.log.levels.INFO)
+local function guard_violations(original, current, backend)
+    local violations = {}
+
+    if type(original) ~= "table" or type(current) ~= "table" then
+        return { "<root>" }
+    end
+
+    if backend == "ffmpeg" then
+        -- Writable: format.tags only. Everything else is read-only.
+        local orig_format = type(original.format) == "table" and original.format or {}
+        local curr_format = type(current.format) == "table" and current.format or {}
+
+        local seen = {}
+        for k, _ in pairs(original) do
+            seen[k] = true
+            if k == "format" then
+                -- compare format except tags
+            elseif not deep_equal(original[k], current[k]) then
+                table.insert(violations, k)
+            end
+        end
+        for k, _ in pairs(current) do
+            if not seen[k] then
+                if k == "format" then
+                    -- handled below
+                else
+                    table.insert(violations, k)
+                end
+            end
+        end
+
+        local seen_fmt = {}
+        for k, _ in pairs(orig_format) do
+            seen_fmt[k] = true
+            if k ~= "tags" and not deep_equal(orig_format[k], curr_format[k]) then
+                table.insert(violations, "format." .. tostring(k))
+            end
+        end
+        for k, _ in pairs(curr_format) do
+            if not seen_fmt[k] and k ~= "tags" then
+                table.insert(violations, "format." .. tostring(k))
+            end
+        end
+
+        -- If format.tags exists but format itself changed type in a weird way, catch it.
+        if original.format ~= nil and type(current.format) ~= "table" then
+            table.insert(violations, "format")
+        end
+
+        return violations
+    end
+
+    -- Mutagen backend (default): writable = tags only.
+    local seen = {}
+    for k, _ in pairs(original) do
+        seen[k] = true
+        if k ~= "tags" and not deep_equal(original[k], current[k]) then
+            table.insert(violations, k)
+        end
+    end
+    for k, _ in pairs(current) do
+        if not seen[k] and k ~= "tags" then
+            table.insert(violations, k)
+        end
+    end
+
+    table.sort(violations, function(a, b) return tostring(a) < tostring(b) end)
+    return violations
 end
 
 local function backend_for(path)
@@ -104,7 +203,7 @@ local function mutagen_write(path, content)
 end
 
 ---------------------------------------------------------------------
--- FFmpeg/ffprobe
+-- FFmpeg/FFprobe
 ---------------------------------------------------------------------
 
 local function ffprobe_read(path)
@@ -207,6 +306,7 @@ function M.open(path, buf)
     buf = buf or vim.api.nvim_get_current_buf()
 
     local lines, err = M.read(path)
+    local content = table.concat(err or lines, "\n")
 
     vim.bo[buf].modifiable = true
     vim.bo[buf].readonly = false
@@ -219,6 +319,7 @@ function M.open(path, buf)
 
     vim.b[buf].omni_source = path
     vim.b[buf].omni_backend = backend_for(path)
+    vim.b[buf].omni_original = (not err) and content or nil
 end
 
 function M.write(path, buf)
@@ -229,10 +330,28 @@ function M.write(path, buf)
     local content = table.concat(lines, "\n")
 
     -- Basic JSON validation before touching the file
-    local ok_json, json_err = pcall(vim.json.decode, content)
+    local ok_json, decoded_or_err = pcall(vim.json.decode, content)
     if not ok_json then
-        notify_err("invalid JSON: " .. tostring(json_err))
+        notify_err("invalid JSON: " .. tostring(decoded_or_err))
         return
+    end
+
+    if M.options.guard then
+        local original_raw = vim.b[buf].omni_original
+        if type(original_raw) == "string" and original_raw ~= "" then
+            local ok_orig, original = pcall(vim.json.decode, original_raw)
+            if ok_orig then
+                local violations = guard_violations(original, decoded_or_err, vim.b[buf].omni_backend)
+                if #violations > 0 then
+                    notify_err(
+                        "refusing to write: read-only field(s) changed: "
+                            .. table.concat(violations, ", ")
+                            .. " (set guard = false to override)"
+                    )
+                    return
+                end
+            end
+        end
     end
 
     local ok, err = M.write_metadata(path, content)
@@ -259,7 +378,7 @@ function M.setup(opts)
         desc = "Load media metadata",
         callback = function(ev)
             M.open(ev.match, ev.buf)
-        end,
+        end
     })
 
     vim.api.nvim_create_autocmd("BufWriteCmd", {
@@ -268,7 +387,7 @@ function M.setup(opts)
         desc = "Apply edited media metadata",
         callback = function(ev)
             M.write(ev.match, ev.buf)
-        end,
+        end
     })
 end
 
