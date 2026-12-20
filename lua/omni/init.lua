@@ -228,7 +228,7 @@ local function ffprobe_read(path)
     return vim.split(out, "\n", { plain = true }), nil
 end
 
-local function ffmpeg_write(path, content)
+local function ffmpeg_write(path, content, original_raw)
     local ok_decode, data = pcall(vim.json.decode, content)
     if not ok_decode or type(data) ~= "table" then
         return nil, "invalid JSON: " .. tostring(data)
@@ -244,10 +244,25 @@ local function ffmpeg_write(path, content)
     local tmp = vim.fn.tempname() .. "." .. ext
 
     local cmd = { ffmpeg, "-y", "-v", "error", "-i", path }
-    -- Keep existing stream/container metadata mapping, then apply edited tags.
-    -- (Removing tags is not fully supported in this fallback; common-tag edits are.)
+    -- Keep existing metadata mapping, then apply edited tags.
     table.insert(cmd, "-map_metadata")
     table.insert(cmd, "0")
+
+    -- If a tag existed before but was removed from format.tags, explicitly clear it.
+    local original_tags = {}
+    if type(original_raw) == "string" and original_raw ~= "" then
+        local ok_orig, orig = pcall(vim.json.decode, original_raw)
+        if ok_orig and type(orig) == "table" and type(orig.format) == "table" and type(orig.format.tags) == "table" then
+            original_tags = orig.format.tags
+        end
+    end
+    for k, _ in pairs(original_tags) do
+        if fmt.tags[k] == nil then
+            table.insert(cmd, "-metadata")
+            table.insert(cmd, tostring(k) .. "=")
+        end
+    end
+
     for k, v in pairs(fmt.tags) do
         if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
             table.insert(cmd, "-metadata")
@@ -293,10 +308,10 @@ function M.read(path)
     return mutagen_read(path)
 end
 
-function M.write_metadata(path, content)
+function M.write_metadata(path, content, original_raw)
     local backend = backend_for(path)
     if backend == "ffmpeg" then
-        return ffmpeg_write(path, content)
+        return ffmpeg_write(path, content, original_raw)
     end
     return mutagen_write(path, content)
 end
@@ -336,8 +351,9 @@ function M.write(path, buf)
         return
     end
 
+    local original_raw = vim.b[buf].omni_original
+
     if M.options.guard then
-        local original_raw = vim.b[buf].omni_original
         if type(original_raw) == "string" and original_raw ~= "" then
             local ok_orig, original = pcall(vim.json.decode, original_raw)
             if ok_orig then
@@ -354,7 +370,7 @@ function M.write(path, buf)
         end
     end
 
-    local ok, err = M.write_metadata(path, content)
+    local ok, err = M.write_metadata(path, content, original_raw)
     if not ok then
         notify_err(err)
         return
