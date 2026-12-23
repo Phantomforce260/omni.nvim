@@ -71,6 +71,14 @@ local function deep_equal(a, b)
     if a == b then
         return true
     end
+    if type(a) == "number" and type(b) == "number" then
+        if a ~= a and b ~= b then
+            return true
+        end
+        local diff = math.abs(a - b)
+        local scale = math.max(math.abs(a), math.abs(b), 1)
+        return diff <= 1e-12 * scale
+    end
     if type(a) ~= type(b) or type(a) ~= "table" then
         return false
     end
@@ -296,6 +304,13 @@ local function ffmpeg_write(path, content, original_raw)
     return true, nil
 end
 
+-- Test surface (no behavior change)
+M._deep_equal = deep_equal
+M._guard_violations = guard_violations
+M._backend_for = backend_for
+M._get_ext = get_ext
+M._extension_patterns = extension_patterns
+
 ---------------------------------------------------------------------
 -- Public API
 ---------------------------------------------------------------------
@@ -384,7 +399,10 @@ end
 function M.setup(opts)
     M.options = vim.tbl_deep_extend("force", defaults, opts or {})
 
-    vim.api.nvim_clear_autocmds({ group = group })
+    local ok = pcall(vim.api.nvim_clear_autocmds, { group = group })
+    if not ok then
+        group = vim.api.nvim_create_augroup("Omni", { clear = true })
+    end
 
     local patterns = extension_patterns(M.options.extensions)
 
